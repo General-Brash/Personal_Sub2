@@ -1,8 +1,4 @@
-import {
-  requestTypeToLegacyStream,
-  resolveUsageRequestType,
-  type UsageRequestTypeLike,
-} from '@/utils/usageRequestType'
+import type { UsageRequestTypeLike } from '@/utils/usageRequestType'
 import { BILLING_MODE_TOKEN } from '@/utils/billingMode'
 
 interface UsageTimingLike extends UsageRequestTypeLike {
@@ -42,10 +38,6 @@ function textOutputTokensForTps(usage: UsageTimingLike): number | null {
   return outputTokens - imageTokens
 }
 
-function isStreamingUsage(usage: UsageTimingLike): boolean {
-  return (requestTypeToLegacyStream(resolveUsageRequestType(usage)) ?? usage.stream) === true
-}
-
 export function calculateUsageOutputTps(usage: UsageTimingLike): number | null {
   const outputTokens = textOutputTokensForTps(usage)
   const { duration_ms: durationMs, first_token_ms: firstTokenMs } = usage
@@ -55,19 +47,19 @@ export function calculateUsageOutputTps(usage: UsageTimingLike): number | null {
   }
 
   let generationMs = durationMs
-  // Exclude the initial wait from streamed generation, but retain a total-time fallback for older logs.
-  if (isStreamingUsage(usage) && firstTokenMs != null) {
+  // Exclude the initial wait from generation, but retain a total-time fallback for older logs.
+  if (firstTokenMs != null) {
     if (typeof firstTokenMs !== 'number' || !Number.isFinite(firstTokenMs) || firstTokenMs < 0) return null
     generationMs -= firstTokenMs
   }
-  if (generationMs <= 0) return null
+  if (!Number.isFinite(generationMs) || generationMs <= 0) return null
 
   const tps = outputTokens / generationMs * 1000
   return Number.isFinite(tps) ? tps : null
 }
 
 export function isUsageOutputTpsEstimated(usage: UsageTimingLike): boolean {
-  return isStreamingUsage(usage) && usage.first_token_ms == null
+  return usage.first_token_ms == null
     && calculateUsageOutputTps(usage) != null
 }
 

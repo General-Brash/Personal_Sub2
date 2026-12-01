@@ -78,15 +78,19 @@ func applyAdminTokenPricing(base *ModelPricing, fields DefaultPricingFields, key
 	if base != nil {
 		*out = *base
 	}
+	out.capturePriorityRatios()
 	if fields.InputPrice != nil {
+		out.InputPricePerTokenPriority = *fields.InputPrice * out.priorityRatios.input
 		out.InputPricePerToken = *fields.InputPrice
 		out.InputPricePresent = true
 	}
 	if fields.OutputPrice != nil {
+		out.OutputPricePerTokenPriority = *fields.OutputPrice * out.priorityRatios.output
 		out.OutputPricePerToken = *fields.OutputPrice
 		out.OutputPricePresent = true
 	}
 	if fields.CacheWritePrice != nil {
+		out.CacheCreationPricePerTokenPriority = *fields.CacheWritePrice * out.priorityRatios.cacheCreation
 		out.CacheCreationPricePerToken = *fields.CacheWritePrice
 		out.CacheCreation5mPrice = *fields.CacheWritePrice
 		out.CacheCreationPriceExplicit = true
@@ -97,6 +101,7 @@ func applyAdminTokenPricing(base *ModelPricing, fields DefaultPricingFields, key
 		out.SupportsCacheBreakdown = true
 	}
 	if fields.CacheReadPrice != nil {
+		out.CacheReadPricePerTokenPriority = *fields.CacheReadPrice * out.priorityRatios.cacheRead
 		out.CacheReadPricePerToken = *fields.CacheReadPrice
 		out.CacheReadPriceExplicit = true
 	}
@@ -443,11 +448,19 @@ func (s *BillingService) effectiveAdminTokenPricing(model string, base *ModelPri
 	if newStandard {
 		if !pricing.CacheCreationPriceExplicit && pricing.CacheCreationPricePerToken == 0 {
 			pricing.CacheCreationPricePerToken = pricing.InputPricePerToken
+			pricing.CacheCreationPricePerTokenPriority = pricing.InputPricePerTokenPriority
+			if pricing.priorityRatios.cacheCreation == 0 {
+				pricing.priorityRatios.cacheCreation = pricing.priorityRatios.input
+			}
 			pricing.CacheCreationPriceExplicit = pricing.InputPricePresent
 		}
 		pricing.CacheCreation5mPrice = pricing.CacheCreationPricePerToken
 		if !pricing.CacheReadPriceExplicit && pricing.CacheReadPricePerToken == 0 {
 			pricing.CacheReadPricePerToken = pricing.InputPricePerToken
+			pricing.CacheReadPricePerTokenPriority = pricing.InputPricePerTokenPriority
+			if pricing.priorityRatios.cacheRead == 0 {
+				pricing.priorityRatios.cacheRead = pricing.priorityRatios.input
+			}
 			pricing.CacheReadPriceExplicit = pricing.InputPricePresent
 		}
 		if !pricing.CacheCreation1hPriceExplicit && pricing.CacheCreation1hPrice == 0 {

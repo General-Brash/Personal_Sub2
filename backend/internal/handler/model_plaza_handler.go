@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"log/slog"
@@ -59,12 +60,15 @@ type modelPlazaOfficialPricing struct {
 
 // modelPlazaModel 广场模型条目：渠道定价（白名单形态）+ 官方参考价。
 type modelPlazaModel struct {
-	LongContextBasis string                     `json:"long_context_basis,omitempty"`
-	TimePricing      *modelPlazaTimePricing     `json:"time_pricing,omitempty"`
-	Name             string                     `json:"name"`
-	Platform         string                     `json:"platform"`
-	Pricing          *userSupportedModelPricing `json:"pricing"`
-	OfficialPricing  *modelPlazaOfficialPricing `json:"official_pricing"`
+	ServiceTier        string                     `json:"service_tier"`
+	BillingServiceTier string                     `json:"billing_service_tier"`
+	QuoteVersion       string                     `json:"quote_version"`
+	LongContextBasis   string                     `json:"long_context_basis,omitempty"`
+	TimePricing        *modelPlazaTimePricing     `json:"time_pricing,omitempty"`
+	Name               string                     `json:"name"`
+	Platform           string                     `json:"platform"`
+	Pricing            *userSupportedModelPricing `json:"pricing"`
+	OfficialPricing    *modelPlazaOfficialPricing `json:"official_pricing"`
 }
 
 // modelPlazaGroup 广场分组条目（白名单字段）。
@@ -114,7 +118,8 @@ func (h *ModelPlazaHandler) Get(c *gin.Context) {
 		return
 	}
 
-	groups, err := h.channelService.ListPlazaGroups(c.Request.Context())
+	pricingCtx := h.plazaPricingContext(c.Request.Context(), subject.UserID)
+	groups, err := h.channelService.ListPlazaGroups(pricingCtx)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -150,6 +155,16 @@ func (h *ModelPlazaHandler) Get(c *gin.Context) {
 	})
 }
 
+func (h *ModelPlazaHandler) plazaPricingContext(ctx context.Context, userID int64) context.Context {
+	var settings *service.OpenAIFastPolicySettings
+	if h.settingService != nil {
+		if loaded, err := h.settingService.GetOpenAIFastPolicySettings(ctx); err == nil {
+			settings = loaded
+		}
+	}
+	return service.WithPlazaOpenAIFastPolicyContext(ctx, settings, userID)
+}
+
 // filterPlazaVisibleGroups 按登录态裁剪分组可见性。
 // allowedExclusive == nil 表示匿名（仅非专属）；非 nil 表示登录（非专属 + 授权专属）。
 func filterPlazaVisibleGroups(
@@ -177,6 +192,7 @@ func toModelPlazaGroupDTO(g *service.PlazaGroup, userRates map[int64]float64) mo
 	for i := range g.Models {
 		m := &g.Models[i]
 		models = append(models, modelPlazaModel{
+			ServiceTier: m.ServiceTier, BillingServiceTier: m.BillingServiceTier, QuoteVersion: m.QuoteVersion,
 			LongContextBasis: string(m.LongContextBasis),
 			TimePricing:      toModelPlazaTimePricing(m.TimePricing),
 			Name:             m.Name,
@@ -299,6 +315,7 @@ func (h *ModelPlazaHandler) GetV2(c *gin.Context) {
 		}
 	}
 	subject, authed := middleware.GetAuthSubjectFromContext(c)
+	pricingCtx := h.plazaPricingContext(c.Request.Context(), subject.UserID)
 	access, err := h.resolveV2Access(c, subject, authed)
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -384,11 +401,11 @@ func (h *ModelPlazaHandler) GetV2(c *gin.Context) {
 					sourceVersions["route"] = route.SourceVersion
 				}
 				quoteInput := service.PriceQuoteInput{
-					Model: route.RequestModelID, GroupID: route.GroupID, Group: route.Group,
+					Model: route.RequestModelID, Platform: item.Platform, GroupID: route.GroupID, Group: route.Group,
 					UserID: subject.UserID, StaticRateMultiplier: &staticRate, UserRateMultiplier: userRate, PeakRateMultiplier: &peakRate,
 					RateSource: rateSource, SourceVersions: sourceVersions,
 				}
-				if q := h.priceQuote.Quote(c.Request.Context(), quoteInput); q != nil {
+				if q := h.priceQuote.Quote(pricingCtx, quoteInput); q != nil {
 					var dynamicFactor *modelPlazaV2DynamicFactor
 					if q.DynamicFactor != nil {
 						dynamicFactor = &modelPlazaV2DynamicFactor{
@@ -396,6 +413,7 @@ func (h *ModelPlazaHandler) GetV2(c *gin.Context) {
 						}
 					}
 					quoteDTO := modelPlazaV2PriceQuote{
+						ServiceTier: q.ServiceTier, BillingServiceTier: q.BillingServiceTier, UserPrice: modelPlazaV2UserPrice(q.UserPrice),
 						QuoteVersion: q.QuoteVersion, PricedAt: q.PricedAt.UTC(), Unit: q.Unit, Currency: q.Currency,
 						SourceVersions:  publicModelPlazaSourceVersions(q.SourceVersions),
 						InputPerMillion: q.InputPerMillion, OutputPerMillion: q.OutputPerMillion,
@@ -670,6 +688,7 @@ func modelPlazaV2QuoteIntervals(values []service.PriceQuoteInterval) []modelPlaz
 	out := make([]modelPlazaV2QuoteInterval, 0, len(values))
 	for _, value := range values {
 		out = append(out, modelPlazaV2QuoteInterval{
+			ImageInputPerMillion: value.ImageInputPerMillion, ImageOutputPerMillion: value.ImageOutputPerMillion,
 			MinTokens: value.MinTokens, MaxTokens: cloneModelPlazaInt(value.MaxTokens), TierLabel: value.TierLabel,
 			InputPerMillion: value.InputPerMillion, OutputPerMillion: value.OutputPerMillion,
 			CacheWritePerMillion: value.CacheWritePerMillion, CacheWrite1hPerMillion: value.CacheWrite1hPerMillion,
@@ -759,6 +778,9 @@ type modelPlazaV2GroupChoice struct {
 }
 
 type modelPlazaV2PriceQuote struct {
+	ServiceTier             string                       `json:"service_tier"`
+	BillingServiceTier      string                       `json:"billing_service_tier"`
+	UserPrice               *modelPlazaV2UserPriceDTO    `json:"user_price,omitempty"`
 	ImageInputPerMillion    *float64                     `json:"image_input_per_million,omitempty"`
 	ImageOutputPerMillion   *float64                     `json:"image_output_per_million,omitempty"`
 	SourceVersions          map[string]string            `json:"source_versions,omitempty"`
@@ -809,6 +831,8 @@ type modelPlazaV2DynamicFactor struct {
 }
 
 type modelPlazaV2QuoteInterval struct {
+	ImageInputPerMillion   *float64 `json:"image_input_per_million,omitempty"`
+	ImageOutputPerMillion  *float64 `json:"image_output_per_million,omitempty"`
 	MinTokens              int      `json:"min_tokens,omitempty"`
 	MaxTokens              *int     `json:"max_tokens,omitempty"`
 	TierLabel              string   `json:"tier_label,omitempty"`
@@ -818,4 +842,29 @@ type modelPlazaV2QuoteInterval struct {
 	CacheWrite1hPerMillion *float64 `json:"cache_write_1h_per_million,omitempty"`
 	CacheReadPerMillion    *float64 `json:"cache_read_per_million,omitempty"`
 	PerRequestPrice        *float64 `json:"per_request_price,omitempty"`
+}
+
+type modelPlazaV2UserPriceDTO struct {
+	InputPerMillion        *float64                    `json:"input_per_million,omitempty"`
+	OutputPerMillion       *float64                    `json:"output_per_million,omitempty"`
+	ImageInputPerMillion   *float64                    `json:"image_input_per_million,omitempty"`
+	ImageOutputPerMillion  *float64                    `json:"image_output_per_million,omitempty"`
+	CacheWritePerMillion   *float64                    `json:"cache_write_per_million,omitempty"`
+	CacheWrite1hPerMillion *float64                    `json:"cache_write_1h_per_million,omitempty"`
+	CacheReadPerMillion    *float64                    `json:"cache_read_per_million,omitempty"`
+	PerRequestPrice        *float64                    `json:"per_request_price,omitempty"`
+	Intervals              []modelPlazaV2QuoteInterval `json:"intervals,omitempty"`
+}
+
+func modelPlazaV2UserPrice(price *service.PriceQuoteUserPrice) *modelPlazaV2UserPriceDTO {
+	if price == nil {
+		return nil
+	}
+	return &modelPlazaV2UserPriceDTO{
+		InputPerMillion: price.InputPerMillion, OutputPerMillion: price.OutputPerMillion,
+		ImageInputPerMillion: price.ImageInputPerMillion, ImageOutputPerMillion: price.ImageOutputPerMillion,
+		CacheWritePerMillion: price.CacheWritePerMillion, CacheWrite1hPerMillion: price.CacheWrite1hPerMillion,
+		CacheReadPerMillion: price.CacheReadPerMillion, PerRequestPrice: price.PerRequestPrice,
+		Intervals: modelPlazaV2QuoteIntervals(price.Intervals),
+	}
 }
