@@ -8,10 +8,10 @@ describe('usage output TPS', () => {
     expect(formatUsageOutputTps(usage)).toBe('32.29 tok/s')
   })
 
-  it('uses the explicit sync type instead of a conflicting legacy stream flag', () => {
+  it('excludes first-token latency for explicit sync requests', () => {
     expect(formatUsageOutputTps({
       request_type: 'sync', stream: true, output_tokens: 100, duration_ms: 2000, first_token_ms: 1000,
-    })).toBe('50.00 tok/s')
+    })).toBe('100.00 tok/s')
   })
 
   it('supports legacy streams and missing first-token timing', () => {

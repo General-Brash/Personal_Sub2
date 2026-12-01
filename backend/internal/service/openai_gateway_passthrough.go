@@ -1526,7 +1526,8 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		}
 	}
 
-	for documentScanner.Scan() {
+	terminalFrameComplete := false
+	for !terminalFrameComplete && documentScanner.Scan() {
 		line := documentScanner.Text()
 		lineStartsClientOutput := false
 		forceFlushFailedEvent := false
@@ -1654,8 +1655,10 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			s.parseSSEUsageBytes(dataBytes, usage)
 		}
 
+		// Stop only after the terminal frame boundary, including paths that continue below.
+		terminalFrameComplete = line == "" && (sawDone || sawTerminalEvent)
 		if !clientDisconnected {
-			if !clientOutputStarted && !lineStartsClientOutput {
+			if !clientOutputStarted && !lineStartsClientOutput && !terminalFrameComplete {
 				pendingBytes += len(line) + 1
 				if guardRetry && pendingBytes > serverAutoRetryPreambleLimit {
 					targetErr := s.serverAutoRetryTarget(c, account, resp, nil, "preamble_limit", nil)
