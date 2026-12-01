@@ -74,42 +74,52 @@
               <span :class="stateClass(choice.availability_state)" class="rounded-full px-2 py-0.5 text-[11px] font-medium">{{ stateLabel(choice.availability_state) }}</span>
             </div>
 
-            <p v-if="choice.price_quote" class="mt-2 text-[11px] text-gray-500 dark:text-gray-400">{{ choice.price_quote.currency }} · {{ pricingUnitLabel(choice.price_quote.pricing_unit) }}</p>
-            <p v-if="choice.price_quote" class="mt-2 text-xs text-gray-500">{{ locale === 'zh' ? '基准单价，需叠加下方倍率；最终账单以请求快照为准。' : 'Base unit prices; factors below apply. The request snapshot determines billing.' }}</p>
-            <dl v-if="choice.price_quote" class="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
-              <div v-if="choice.price_quote.input_per_million != null">
+            <div v-if="choice.price_quote" class="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
+              <span class="text-gray-500 dark:text-gray-400">{{ choice.price_quote.currency }} · {{ pricingUnitLabel(choice.price_quote.pricing_unit) }}</span>
+              <span class="rounded bg-cyan-50 px-2 py-1 text-cyan-700 dark:bg-cyan-900/30 dark:text-cyan-300">{{ serviceTierLabel(choice.price_quote) }}</span>
+            </div>
+            <p v-if="choice.price_quote && choice.price_quote.billing_service_tier !== 'unknown'" class="mt-2 text-xs text-gray-500">{{ choice.price_quote.user_price ? (locale === 'zh' ? '当前实付单价，已包含下方倍率；最终账单以请求快照为准。' : 'Current customer unit prices include the factors below. The request snapshot determines billing.') : (locale === 'zh' ? '基准单价，需叠加下方倍率；最终账单以请求快照为准。' : 'Base unit prices; factors below apply. The request snapshot determines billing.') }}</p>
+            <dl v-if="choice.price_quote && choice.price_quote.billing_service_tier !== 'unknown'" class="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
+              <template v-for="prices in [displayPrices(choice.price_quote)]" :key="choice.price_quote.quote_version">
+              <div v-if="prices.input_per_million != null">
                 <dt class="text-gray-500 dark:text-gray-400">{{ locale === 'zh' ? '输入 / 1M' : 'Input / 1M' }}</dt>
-                <dd class="font-mono font-medium text-gray-900 dark:text-white">${{ formatPrice(choice.price_quote.input_per_million) }}</dd>
+                <dd class="font-mono font-medium text-gray-900 dark:text-white">${{ formatPrice(prices.input_per_million) }}</dd>
               </div>
-              <div v-if="choice.price_quote.output_per_million != null">
+              <div v-if="prices.output_per_million != null">
                 <dt class="text-gray-500 dark:text-gray-400">{{ locale === 'zh' ? '输出 / 1M' : 'Output / 1M' }}</dt>
-                <dd class="font-mono font-medium text-gray-900 dark:text-white">${{ formatPrice(choice.price_quote.output_per_million) }}</dd>
+                <dd class="font-mono font-medium text-gray-900 dark:text-white">${{ formatPrice(prices.output_per_million) }}</dd>
               </div>
-              <div v-if="choice.price_quote.image_input_per_million != null">
+              <div v-if="prices.image_input_per_million != null">
                 <dt class="text-gray-500 dark:text-gray-400">{{ locale === 'zh' ? '图片输入 / 1M' : 'Image input / 1M' }}</dt>
-                <dd class="font-mono font-medium" data-testid="plaza-image-input-price">${{ formatPrice(choice.price_quote.image_input_per_million) }}</dd>
+                <dd class="font-mono font-medium" data-testid="plaza-image-input-price">${{ formatPrice(prices.image_input_per_million) }}</dd>
               </div>
-              <div v-if="choice.price_quote.image_output_per_million != null">
+              <div v-if="prices.image_output_per_million != null">
                 <dt class="text-gray-500 dark:text-gray-400">{{ locale === 'zh' ? '图片输出 / 1M' : 'Image output / 1M' }}</dt>
-                <dd class="font-mono font-medium" data-testid="plaza-image-output-price">${{ formatPrice(choice.price_quote.image_output_per_million) }}</dd>
+                <dd class="font-mono font-medium" data-testid="plaza-image-output-price">${{ formatPrice(prices.image_output_per_million) }}</dd>
               </div>
-              <div v-if="choice.price_quote.cache_read_per_million != null">
+              <div v-if="prices.cache_read_per_million != null">
                 <dt class="text-gray-500 dark:text-gray-400">{{ locale === 'zh' ? '缓存读取 / 1M' : 'Cache read / 1M' }}</dt>
-                <dd class="font-mono font-medium text-gray-900 dark:text-white">${{ formatPrice(choice.price_quote.cache_read_per_million) }}</dd>
+                <dd class="font-mono font-medium text-gray-900 dark:text-white">${{ formatPrice(prices.cache_read_per_million) }}</dd>
               </div>
-              <div v-if="choice.price_quote.cache_write_per_million != null"><dt class="text-gray-500">{{locale === 'zh' ? '缓存写入 / 1M' : 'Cache write / 1M'}}</dt><dd class="font-mono">${{formatPrice(choice.price_quote.cache_write_per_million)}}</dd></div>
-              <div v-if="choice.price_quote.cache_write_1h_per_million != null"><dt class="text-gray-500">{{locale === 'zh' ? '缓存写入 1h / 1M' : '1h cache write / 1M'}}</dt><dd class="font-mono">${{formatPrice(choice.price_quote.cache_write_1h_per_million)}}</dd></div>
-              <div v-if="choice.price_quote.per_request_price != null">
+              <div v-if="prices.cache_write_per_million != null"><dt class="text-gray-500">{{locale === 'zh' ? '缓存写入 / 1M' : 'Cache write / 1M'}}</dt><dd class="font-mono">${{formatPrice(prices.cache_write_per_million)}}</dd></div>
+              <div v-if="prices.cache_write_1h_per_million != null"><dt class="text-gray-500">{{locale === 'zh' ? '缓存写入 1h / 1M' : '1h cache write / 1M'}}</dt><dd class="font-mono">${{formatPrice(prices.cache_write_1h_per_million)}}</dd></div>
+              <div v-if="prices.per_request_price != null">
                 <dt class="text-gray-500 dark:text-gray-400">{{ pricingUnitLabel(choice.price_quote.pricing_unit) }}</dt>
-                <dd class="font-mono font-medium text-gray-900 dark:text-white">${{ formatPrice(choice.price_quote.per_request_price) }}</dd>
+                <dd class="font-mono font-medium text-gray-900 dark:text-white">${{ formatPrice(prices.per_request_price) }}</dd>
               </div>
+              </template>
             </dl>
             <p v-else class="mt-3 text-xs font-medium text-amber-700 dark:text-amber-300">{{ locale === 'zh' ? '报价未知，不显示 0 元。' : 'Quote unknown; zero is not shown.' }}</p>
-            <div v-if="choice.price_quote?.intervals?.length" class="mt-3 space-y-1 rounded bg-gray-50 p-2 text-xs dark:bg-dark-700">
-              <div v-for="(interval,index) in choice.price_quote.intervals" :key="index" class="flex flex-wrap justify-between gap-2">
+            <div v-if="choice.price_quote && displayPrices(choice.price_quote).intervals?.length" class="mt-3 space-y-1 rounded bg-gray-50 p-2 text-xs dark:bg-dark-700">
+              <div v-for="(interval,index) in displayPrices(choice.price_quote).intervals" :key="index" class="flex flex-wrap justify-between gap-2">
                 <span>{{interval.tier_label || `${interval.min_tokens ?? 0}–${interval.max_tokens ?? '∞'} tokens`}}</span>
                 <span v-if="interval.input_per_million != null">{{locale==='zh'?'输入':'Input'}} ${{formatPrice(interval.input_per_million)}} / 1M</span>
                 <span v-if="interval.output_per_million != null">{{locale==='zh'?'输出':'Output'}} ${{formatPrice(interval.output_per_million)}} / 1M</span>
+                <span v-if="interval.image_input_per_million != null">{{locale==='zh'?'图片输入':'Image input'}} ${{formatPrice(interval.image_input_per_million)}} / 1M</span>
+                <span v-if="interval.image_output_per_million != null">{{locale==='zh'?'图片输出':'Image output'}} ${{formatPrice(interval.image_output_per_million)}} / 1M</span>
+                <span v-if="interval.cache_read_per_million != null">{{locale==='zh'?'缓存读取':'Cache read'}} ${{formatPrice(interval.cache_read_per_million)}} / 1M</span>
+                <span v-if="interval.cache_write_per_million != null">{{locale==='zh'?'缓存写入 5m':'5m cache write'}} ${{formatPrice(interval.cache_write_per_million)}} / 1M</span>
+                <span v-if="interval.cache_write_1h_per_million != null">{{locale==='zh'?'缓存写入 1h':'1h cache write'}} ${{formatPrice(interval.cache_write_1h_per_million)}} / 1M</span>
                 <span v-if="interval.per_request_price != null">${{formatPrice(interval.per_request_price)}} / {{ pricingUnitLabel(choice.price_quote.pricing_unit) }}</span>
               </div>
             </div>
@@ -148,6 +158,7 @@
             <p v-if="choice.price_quote?.priced_at" class="mt-2 break-all text-[11px] text-gray-400 dark:text-gray-500">
               {{ locale === 'zh' ? '报价时间' : 'Priced at' }}: {{ formatDate(choice.price_quote.priced_at) }}
             </p>
+            <p v-if="choice.price_quote?.quote_version" :title="choice.price_quote.quote_version" class="mt-1 break-all font-mono text-[11px] text-gray-400 dark:text-gray-500">{{ locale === 'zh' ? '报价版本' : 'Quote version' }}: {{ choice.price_quote.quote_version.slice(0, 19) }}</p>
             </template>
           </div>
           <p v-else class="text-xs text-amber-700">{{ locale === 'zh' ? '报价未知。' : 'Quote unknown.' }}</p>
@@ -168,7 +179,7 @@ import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import ModelPlazaAdminPanel from './ModelPlazaAdminPanel.vue'
 import { useAuthStore } from '@/stores/auth'
-import type { ModelPlazaAvailabilityState, ModelPlazaV2GroupChoice, ModelPlazaV2Model, ModelPlazaV2PriceCondition, ModelPlazaV2Response } from '@/api/modelPlaza'
+import type { ModelPlazaAvailabilityState, ModelPlazaV2GroupChoice, ModelPlazaV2Model, ModelPlazaV2PriceCondition, ModelPlazaV2PriceQuote, ModelPlazaV2UserPrice, ModelPlazaV2Response } from '@/api/modelPlaza'
 
 const authStore = useAuthStore()
 
@@ -258,6 +269,19 @@ const filteredModels = computed(() => {
 function validAmount(value: number | null | undefined): value is number {
   return value != null && Number.isFinite(value) && value >= 0
 }
+function displayPrices(quote: ModelPlazaV2PriceQuote): ModelPlazaV2UserPrice {
+  return quote.user_price ?? quote
+}
+
+function serviceTierLabel(quote: ModelPlazaV2PriceQuote): string {
+  if (quote.service_tier === 'unknown' || quote.billing_service_tier === 'unknown') {
+    return locale.value === 'zh' ? '档位未定' : 'Tier unknown'
+  }
+  if (quote.service_tier !== 'priority') return 'Standard'
+  return quote.billing_service_tier === 'standard'
+    ? (locale.value === 'zh' ? 'Fast · 按 Standard 计费' : 'Fast · Standard billing')
+    : 'Fast'
+}
 function knownQuote(choice: ModelPlazaV2GroupChoice): boolean {
   const q = choice.price_quote
   return !!q && (validAmount(q.per_request_price) || validAmount(q.input_per_million) || validAmount(q.output_per_million))
@@ -284,7 +308,12 @@ function samplePrice(choice: ModelPlazaV2GroupChoice): { currency: string; unit:
     ? q.input_per_million + q.output_per_million
     : ['per_request', 'per_image', 'per_second'].includes(q.pricing_unit) && validAmount(q.per_request_price) ? q.per_request_price : null
   if (base === null) return null
-  const amount = base * rate * (q.peak_rate_multiplier ?? 1) * (q.channel_time_multiplier ?? 1) * dynamic
+  const paid = q.user_price
+  const amount = paid
+    ? q.pricing_unit === 'per_1m_tokens' && validAmount(paid.input_per_million) && validAmount(paid.output_per_million)
+      ? paid.input_per_million + paid.output_per_million
+      : validAmount(paid.per_request_price) ? paid.per_request_price : NaN
+    : base * rate * (q.peak_rate_multiplier ?? 1) * (q.channel_time_multiplier ?? 1) * dynamic
   return Number.isFinite(amount) ? { currency: q.currency, unit: q.pricing_unit, amount } : null
 }
 function defaultChoice(items: ChoiceItem[]): { key: string; comparable: boolean } {
@@ -409,12 +438,14 @@ function pricingUnitLabel(unit: string): string {
 }
 
 function conditionSummary(condition: ModelPlazaV2PriceCondition): string {
+  const prices = condition
   const parts: string[] = []
-  if (condition.input_per_million != null) parts.push(`in $${formatPrice(condition.input_per_million)}`)
-  if (condition.image_input_per_million != null) parts.push(`image in $${formatPrice(condition.image_input_per_million)} / 1M`)
-  if (condition.image_output_per_million != null) parts.push(`image out $${formatPrice(condition.image_output_per_million)} / 1M`)
-  if (condition.output_per_million != null) parts.push(`out $${formatPrice(condition.output_per_million)}`)
-  if (condition.per_request_price != null) parts.push(`${pricingUnitLabel(condition.pricing_unit)} $${formatPrice(condition.per_request_price)}`)
+  if (prices.input_per_million != null) parts.push(`in $${formatPrice(prices.input_per_million)}`)
+  if (prices.image_input_per_million != null) parts.push(`image in $${formatPrice(prices.image_input_per_million)} / 1M`)
+  if (prices.image_output_per_million != null) parts.push(`image out $${formatPrice(prices.image_output_per_million)} / 1M`)
+  if (prices.output_per_million != null) parts.push(`out $${formatPrice(prices.output_per_million)}`)
+  if (prices.per_request_price != null) parts.push(`${pricingUnitLabel(condition.pricing_unit)} $${formatPrice(prices.per_request_price)}`)
+  if (parts.length) parts.unshift(locale.value === 'zh' ? '基准' : 'Base')
   return parts.join(' · ') || (locale.value === 'zh' ? '条件价' : 'Conditional price')
 }
 </script>

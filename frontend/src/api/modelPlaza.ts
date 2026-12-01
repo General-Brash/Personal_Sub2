@@ -44,6 +44,9 @@ export interface PlazaTimePricing {
 }
 
 export interface PlazaModel {
+  service_tier?: 'standard' | 'priority' | 'unknown'
+  billing_service_tier?: 'standard' | 'priority' | 'unknown'
+  quote_version?: string
   name: string
   platform: string
   /** 实收口径的展示定价：多档时 intervals 为各档绝对单价（已由计费服务折算）；均为标准时段价。 */
@@ -105,6 +108,8 @@ export type ModelPlazaAvailabilityState =
   | 'unknown'
 
 export interface ModelPlazaV2QuoteInterval {
+  image_input_per_million?: number | null
+  image_output_per_million?: number | null
   min_tokens?: number
   max_tokens?: number | null
   tier_label?: string
@@ -131,7 +136,24 @@ export interface ModelPlazaV2PriceCondition {
   intervals?: ModelPlazaV2QuoteInterval[]
 }
 
+/** Customer unit prices including the quote's applicable rate factors once. */
+export interface ModelPlazaV2UserPrice {
+  input_per_million?: number | null
+  output_per_million?: number | null
+  image_input_per_million?: number | null
+  image_output_per_million?: number | null
+  cache_write_per_million?: number | null
+  cache_write_1h_per_million?: number | null
+  cache_read_per_million?: number | null
+  per_request_price?: number | null
+  intervals?: ModelPlazaV2QuoteInterval[]
+}
+
 export interface ModelPlazaV2PriceQuote {
+  service_tier?: 'standard' | 'priority' | 'unknown'
+  billing_service_tier?: 'standard' | 'priority' | 'unknown'
+  /** Absent when the service tier or customer rate factors are not fully known. */
+  user_price?: ModelPlazaV2UserPrice | null
   image_input_per_million?: number | null
   image_output_per_million?: number | null
   peak_rate_multiplier?: number | null

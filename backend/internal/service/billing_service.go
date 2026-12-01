@@ -126,6 +126,43 @@ type ModelPricing struct {
 	ImageOutputPriceExplicit           bool     // 是否由渠道定价显式设定（为 true 时即使 == 0 也不回退）
 
 	MaxReasoningEffortMultiplier *float64 // max reasoning effort 的渠道倍率
+
+	// Preserve each field's catalog ratio across zero-price and interval overrides.
+	priorityRatios priorityPricingRatios
+}
+
+type priorityPricingRatios struct {
+	input         float64
+	output        float64
+	cacheCreation float64
+	cacheRead     float64
+}
+
+func priorityPricingRatio(standard, priority, saved float64) float64 {
+	if saved > 0 {
+		return saved
+	}
+	if standard > 0 && priority > 0 {
+		return priority / standard
+	}
+	return 0
+}
+
+func (p *ModelPricing) capturePriorityRatios() {
+	p.priorityRatios.input = priorityPricingRatio(p.InputPricePerToken, p.InputPricePerTokenPriority, p.priorityRatios.input)
+	p.priorityRatios.output = priorityPricingRatio(p.OutputPricePerToken, p.OutputPricePerTokenPriority, p.priorityRatios.output)
+	p.priorityRatios.cacheCreation = priorityPricingRatio(p.CacheCreationPricePerToken, p.CacheCreationPricePerTokenPriority, p.priorityRatios.cacheCreation)
+	p.priorityRatios.cacheRead = priorityPricingRatio(p.CacheReadPricePerToken, p.CacheReadPricePerTokenPriority, p.priorityRatios.cacheRead)
+}
+
+func priorityTierPrice(standard, priority, ratio float64) float64 {
+	if ratio > 0 {
+		return standard * ratio
+	}
+	if priority > 0 {
+		return priority
+	}
+	return standard
 }
 
 const (
@@ -152,7 +189,8 @@ func usePriorityServiceTierPricing(serviceTier string, pricing *ModelPricing) bo
 		return false
 	}
 	return pricing.InputPricePerTokenPriority > 0 || pricing.OutputPricePerTokenPriority > 0 ||
-		pricing.CacheCreationPricePerTokenPriority > 0 || pricing.CacheReadPricePerTokenPriority > 0
+		pricing.CacheCreationPricePerTokenPriority > 0 || pricing.CacheReadPricePerTokenPriority > 0 ||
+		pricing.priorityRatios != (priorityPricingRatios{})
 }
 
 func channelTierOverridePrice(baseStandard, baseTier, channelStandard float64) float64 {
@@ -166,20 +204,21 @@ func applyChannelTokenPriceOverrides(pricing *ModelPricing, channelPricing *Chan
 	if pricing == nil || channelPricing == nil {
 		return
 	}
+	pricing.capturePriorityRatios()
 	if channelPricing.InputPrice != nil {
-		priority := channelTierOverridePrice(pricing.InputPricePerToken, pricing.InputPricePerTokenPriority, *channelPricing.InputPrice)
+		priority := *channelPricing.InputPrice * pricing.priorityRatios.input
 		pricing.InputPricePerToken = *channelPricing.InputPrice
 		pricing.InputPricePresent = true
 		pricing.InputPricePerTokenPriority = priority
 	}
 	if channelPricing.OutputPrice != nil {
-		priority := channelTierOverridePrice(pricing.OutputPricePerToken, pricing.OutputPricePerTokenPriority, *channelPricing.OutputPrice)
+		priority := *channelPricing.OutputPrice * pricing.priorityRatios.output
 		pricing.OutputPricePerToken = *channelPricing.OutputPrice
 		pricing.OutputPricePresent = true
 		pricing.OutputPricePerTokenPriority = priority
 	}
 	if channelPricing.CacheWritePrice != nil {
-		priority := channelTierOverridePrice(pricing.CacheCreationPricePerToken, pricing.CacheCreationPricePerTokenPriority, *channelPricing.CacheWritePrice)
+		priority := *channelPricing.CacheWritePrice * pricing.priorityRatios.cacheCreation
 		pricing.CacheCreationPricePerToken = *channelPricing.CacheWritePrice
 		pricing.CacheCreationPricePerTokenPriority = priority
 		pricing.CacheCreationPriceExplicit = true
@@ -194,7 +233,7 @@ func applyChannelTokenPriceOverrides(pricing *ModelPricing, channelPricing *Chan
 		pricing.SupportsCacheBreakdown = true
 	}
 	if channelPricing.CacheReadPrice != nil {
-		priority := channelTierOverridePrice(pricing.CacheReadPricePerToken, pricing.CacheReadPricePerTokenPriority, *channelPricing.CacheReadPrice)
+		priority := *channelPricing.CacheReadPrice * pricing.priorityRatios.cacheRead
 		pricing.CacheReadPricePerToken = *channelPricing.CacheReadPrice
 		pricing.CacheReadPriceExplicit = true
 		pricing.CacheReadPricePerTokenPriority = priority
@@ -244,6 +283,8 @@ func pricingWithPriorityMultiplier(base *ModelPricing, multiplier float64) *Mode
 	cloned.OutputPricePerTokenPriority = cloned.OutputPricePerToken * multiplier
 	cloned.CacheCreationPricePerTokenPriority = cloned.CacheCreationPricePerToken * multiplier
 	cloned.CacheReadPricePerTokenPriority = cloned.CacheReadPricePerToken * multiplier
+	cloned.priorityRatios = priorityPricingRatios{}
+	cloned.capturePriorityRatios()
 	return &cloned
 }
 
@@ -1401,16 +1442,13 @@ func (s *BillingService) computeTokenBreakdown(
 	tierMultiplier := 1.0
 
 	if usePriorityServiceTierPricing(serviceTier, pricing) {
-		if pricing.InputPricePerTokenPriority > 0 {
-			inputPrice = pricing.InputPricePerTokenPriority
-		}
-		if pricing.OutputPricePerTokenPriority > 0 {
-			outputPrice = pricing.OutputPricePerTokenPriority
-		}
-		if pricing.CacheReadPricePerTokenPriority > 0 {
-			cacheReadPrice = pricing.CacheReadPricePerTokenPriority
-		}
-		if pricing.CacheCreationPricePerTokenPriority > 0 {
+		inputPrice = priorityTierPrice(inputPrice, pricing.InputPricePerTokenPriority, pricing.priorityRatios.input)
+		outputPrice = priorityTierPrice(outputPrice, pricing.OutputPricePerTokenPriority, pricing.priorityRatios.output)
+		cacheReadPrice = priorityTierPrice(cacheReadPrice, pricing.CacheReadPricePerTokenPriority, pricing.priorityRatios.cacheRead)
+		// Apply the cache-write ratio to either the flat price or TTL prices, not both.
+		if ratio := priorityPricingRatio(cacheCreationPrice, pricing.CacheCreationPricePerTokenPriority, pricing.priorityRatios.cacheCreation); ratio > 0 {
+			cacheCreationMultiplier = ratio
+		} else if pricing.CacheCreationPricePerTokenPriority > 0 {
 			cacheCreationPrice = pricing.CacheCreationPricePerTokenPriority
 		}
 	} else {
@@ -1429,7 +1467,7 @@ func (s *BillingService) computeTokenBreakdown(
 		// 缓存创建（cache_write）也是输入侧操作，三档价格（标准 / 5m / 1h）
 		// 都通过 computeCacheCreationCost 直接读取 pricing.*，不会经过这里
 		// 的倍率修改，因此显式向下传一个倍率，避免长上下文场景下被漏乘。
-		cacheCreationMultiplier = pricing.LongContextInputMultiplier
+		cacheCreationMultiplier *= pricing.LongContextInputMultiplier
 	}
 
 	bd := &CostBreakdown{}
@@ -1493,7 +1531,7 @@ func (s *BillingService) computeTokenBreakdown(
 }
 
 // computeCacheCreationCost 计算缓存创建费用（支持 5m/1h 分类或标准计费）。
-// multiplier 用于长上下文等场景下的整体价格缩放（普通调用传 1.0 即可）。
+// multiplier carries the selected priority ratio and long-context scaling.
 func (s *BillingService) computeCacheCreationCost(pricing *ModelPricing, tokens UsageTokens, price, multiplier float64) float64 {
 	if pricing.SupportsCacheBreakdown && (pricing.CacheCreationPriceExplicit || pricing.CacheCreation1hPriceExplicit || pricing.CacheCreation5mPrice > 0 || pricing.CacheCreation1hPrice > 0) {
 		if tokens.CacheCreation5mTokens == 0 && tokens.CacheCreation1hTokens == 0 && tokens.CacheCreationTokens > 0 {
@@ -1715,11 +1753,15 @@ func enforceOpenAIFastPricingRatio(pricing *ModelPricing, ratio float64) {
 	}
 	pricing.InputPricePerTokenPriority = pricing.InputPricePerToken * ratio
 	pricing.OutputPricePerTokenPriority = pricing.OutputPricePerToken * ratio
+	pricing.priorityRatios.input = ratio
+	pricing.priorityRatios.output = ratio
 	if pricing.CacheReadPricePerToken > 0 {
 		pricing.CacheReadPricePerTokenPriority = pricing.CacheReadPricePerToken * ratio
+		pricing.priorityRatios.cacheRead = ratio
 	}
 	if pricing.CacheCreationPricePerToken > 0 {
 		pricing.CacheCreationPricePerTokenPriority = pricing.CacheCreationPricePerToken * ratio
+		pricing.priorityRatios.cacheCreation = ratio
 	}
 }
 

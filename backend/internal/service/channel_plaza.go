@@ -2,6 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -20,12 +23,15 @@ type PlazaOfficialPricing struct {
 
 // PlazaModel 模型广场中单个模型条目：渠道定价 + 官方参考价。
 type PlazaModel struct {
-	LongContextBasis ContextPricingBasis
-	TimePricing      *TimePricingSchedule
-	Name             string
-	Platform         string
-	Pricing          *ChannelModelPricing
-	OfficialPricing  *PlazaOfficialPricing
+	ServiceTier        string
+	BillingServiceTier string
+	QuoteVersion       string
+	LongContextBasis   ContextPricingBasis
+	TimePricing        *TimePricingSchedule
+	Name               string
+	Platform           string
+	Pricing            *ChannelModelPricing
+	OfficialPricing    *PlazaOfficialPricing
 }
 
 // PlazaGroup 模型广场中以分组为顶层的条目。
@@ -276,23 +282,36 @@ func (s *ChannelService) lookupOfficialPricing(ctx context.Context, modelName st
 }
 
 func (s *ChannelService) fillPlazaDisplayPricing(ctx context.Context, m *PlazaModel, g *Group) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = WithResolvedTargetPlatform(ctx, m.Platform)
+	var mode BillingMode
+	if m.Pricing != nil {
+		mode = m.Pricing.BillingMode
+	}
+	m.ServiceTier, m.BillingServiceTier = plazaServiceTiers(ctx, g, m.Name, mode)
+	defer func() {
+		// Include the tier policy even when free Fast has the same numeric prices.
+		m.QuoteVersion = plazaDisplayQuoteVersion(m)
+	}()
 	if s.plazaBillingService != nil && s.plazaResolver != nil {
 		var groupID *int64
 		if g != nil {
 			groupID = &g.ID
 		}
 		resolved := s.plazaResolver.Resolve(ctx, PricingInput{Model: m.Name, GroupID: groupID, Group: g})
+		m.ServiceTier, m.BillingServiceTier = plazaServiceTiers(ctx, g, m.Name, resolved.Mode)
 		if resolved.Mode != BillingModeToken && resolved.Mode != "" {
 			resolved = applyDedicatedMediaQuotePrices(m.Name, g, resolved)
 			m.Pricing = defaultResolvedDisplayPricing(resolved, m.Pricing)
 			return
 		}
-		sched, err := s.plazaBillingService.ResolveContextPricingSchedule(ctx, s.plazaResolver, ContextPricingScheduleInput{
-			Model:    m.Name,
-			Group:    g,
-			Platform: m.Platform,
+		sched, err := s.plazaBillingService.resolvedContextPricingSchedule(TokenCostRequest{
+			Ctx: ctx, Model: m.Name, Group: g, Resolver: s.plazaResolver, Resolved: resolved,
 		})
 		if err == nil && sched != nil && len(sched.Tiers) > 0 {
+			m.ServiceTier, m.BillingServiceTier = sched.ServiceTier, sched.BillingServiceTier
 			m.Pricing = withDefaultMaxReasoningEffortMultiplier(plazaPricingFromSchedule(m.Pricing, sched), m.Name)
 			if len(sched.Tiers) > 1 {
 				m.LongContextBasis = sched.Basis
@@ -301,7 +320,28 @@ func (s *ChannelService) fillPlazaDisplayPricing(ctx context.Context, m *PlazaMo
 			return
 		}
 	}
+	if m.BillingServiceTier == "priority" || m.BillingServiceTier == "unknown" {
+		m.Pricing = nil
+		return
+	}
 	m.Pricing = withDefaultMaxReasoningEffortMultiplier(plazaImageDisplayPricing(m.Pricing, g), m.Name)
+}
+
+func plazaDisplayQuoteVersion(model *PlazaModel) string {
+	payload := struct {
+		Name        string
+		Platform    string
+		ServiceTier string
+		BillingTier string
+		Pricing     *ChannelModelPricing
+		TimePricing *TimePricingSchedule
+	}{model.Name, model.Platform, model.ServiceTier, model.BillingServiceTier, model.Pricing, model.TimePricing}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "sha256:unavailable"
+	}
+	sum := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 func withDefaultMaxReasoningEffortMultiplier(pricing *ChannelModelPricing, model string) *ChannelModelPricing {
@@ -322,18 +362,18 @@ func withDefaultMaxReasoningEffortMultiplier(pricing *ChannelModelPricing, model
 func plazaPricingFromSchedule(raw *ChannelModelPricing, sched *ContextPricingSchedule) *ChannelModelPricing {
 	out := &ChannelModelPricing{BillingMode: BillingModeToken}
 	if raw != nil {
-		out.ImageInputPrice = raw.ImageInputPrice
-		out.CacheWrite1hPrice = raw.CacheWrite1hPrice
 		out.FastMultiplier = raw.FastMultiplier
 		out.FlexMultiplier = raw.FlexMultiplier
-		out.ImageOutputPrice = raw.ImageOutputPrice
 		out.PerRequestPrice = raw.PerRequestPrice
 		out.MaxReasoningEffortMultiplier = raw.MaxReasoningEffortMultiplier
 	}
 	first := sched.Tiers[0]
 	out.InputPrice = first.Input
 	out.OutputPrice = first.Output
+	out.ImageInputPrice = first.ImageInput
+	out.ImageOutputPrice = first.ImageOutput
 	out.CacheWritePrice = first.CacheWrite
+	out.CacheWrite1hPrice = first.CacheWrite1h
 	out.CacheReadPrice = first.CacheRead
 	if len(sched.Tiers) > 1 {
 		out.Intervals = plazaIntervalsFromTiers(sched.Tiers)
@@ -345,14 +385,15 @@ func plazaIntervalsFromTiers(tiers []ContextPricingTier) []PricingInterval {
 	intervals := make([]PricingInterval, 0, len(tiers))
 	for i, t := range tiers {
 		intervals = append(intervals, PricingInterval{
-			MinTokens:       t.MinTokens,
-			MaxTokens:       t.MaxTokens,
-			TierLabel:       t.Label,
-			InputPrice:      t.Input,
-			OutputPrice:     t.Output,
-			CacheWritePrice: t.CacheWrite,
-			CacheReadPrice:  t.CacheRead,
-			SortOrder:       i,
+			MinTokens:         t.MinTokens,
+			MaxTokens:         t.MaxTokens,
+			TierLabel:         t.Label,
+			InputPrice:        t.Input,
+			OutputPrice:       t.Output,
+			CacheWritePrice:   t.CacheWrite,
+			CacheWrite1hPrice: t.CacheWrite1h,
+			CacheReadPrice:    t.CacheRead,
+			SortOrder:         i,
 		})
 	}
 	return intervals

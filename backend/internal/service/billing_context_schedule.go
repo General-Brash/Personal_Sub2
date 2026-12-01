@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strconv"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 )
 
 // ContextPricingBasis 阶梯的计价基准。当前只有整单口径；历史上的
@@ -19,13 +21,16 @@ const ContextPricingBasisWholeRequest ContextPricingBasis = "whole_request"
 // ContextPricingTier (MinTokens, MaxTokens] 区间内的有效 per-token 单价（USD）。
 // nil 表示该项无价/不计费；MaxTokens 为 nil 表示无上限。
 type ContextPricingTier struct {
-	MinTokens  int
-	MaxTokens  *int
-	Label      string
-	Input      *float64
-	Output     *float64
-	CacheWrite *float64
-	CacheRead  *float64
+	MinTokens    int
+	MaxTokens    *int
+	Label        string
+	Input        *float64
+	Output       *float64
+	CacheWrite   *float64
+	CacheWrite1h *float64
+	CacheRead    *float64
+	ImageInput   *float64
+	ImageOutput  *float64
 }
 
 // TimePricingPeriod 分时倍率时段：配置时区当天 [StartTime, EndTime) 内整单费用乘 Multiplier。
@@ -47,9 +52,11 @@ type TimePricingSchedule struct {
 // 单价由真实计费函数探针得出，与扣费同源；单档表示无阶梯。
 // Tiers 为标准时段单价；TimePricing 非 nil 时，落在时段内的请求整单再乘对应倍率。
 type ContextPricingSchedule struct {
-	Basis       ContextPricingBasis
-	Tiers       []ContextPricingTier
-	TimePricing *TimePricingSchedule
+	ServiceTier        string
+	BillingServiceTier string
+	Basis              ContextPricingBasis
+	Tiers              []ContextPricingTier
+	TimePricing        *TimePricingSchedule
 }
 
 // ContextPricingScheduleInput 阶梯表查询输入。
@@ -100,26 +107,97 @@ func (s *BillingService) ResolveContextPricingSchedule(ctx context.Context, reso
 		return nil, nil
 	}
 
-	req := TokenCostRequest{
+	return s.resolvedContextPricingSchedule(TokenCostRequest{
 		Ctx:            ctx,
 		Model:          in.Model,
 		Group:          in.Group,
 		RateMultiplier: 1,
 		Resolver:       resolver,
 		Resolved:       resolved,
+	})
+}
+
+// WithPlazaOpenAIFastPolicyContext binds one request's policy snapshot and trusted
+// user identity. A nil snapshot keeps the gateway's fail-open behavior.
+func WithPlazaOpenAIFastPolicyContext(ctx context.Context, settings *OpenAIFastPolicySettings, userID int64) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	if userID < 0 {
+		userID = 0
+	}
+	if settings == nil {
+		settings = DefaultOpenAIFastPolicySettings()
+	}
+	ctx = context.WithValue(ctx, ctxkey.UserID, userID)
+	return withOpenAIFastPolicyContext(ctx, settings)
+}
+
+// Free Fast changes the billing tier only. Without a selected account, both
+// OpenAI account scopes must agree before a token quote can publish prices.
+func plazaServiceTiers(ctx context.Context, group *Group, model string, mode BillingMode) (string, string) {
+	if group == nil || !groupSupportsOpenAIFast(group.Platform) || !group.ForceOpenAIFast {
+		return "standard", "standard"
+	}
+	platform := group.Platform
+	if target, ok := ResolvedTargetPlatformFromContext(ctx); ok {
+		platform = target
+	}
+	if platform != PlatformOpenAI {
+		return "standard", "standard"
+	}
+	if mode == "" || mode == BillingModeToken {
+		settings := openAIFastPolicySettingsFromContext(ctx)
+		userID := openAIFastPolicyUserID(ctx)
+		serviceTier := ""
+		for _, accountType := range []string{AccountTypeOAuth, AccountTypeAPIKey} {
+			action, _ := evaluateOpenAIFastPolicyWithSettings(settings, userID, &Account{Platform: PlatformOpenAI, Type: accountType}, model, OpenAIFastTierPriority)
+			tier := OpenAIFastTierPriority
+			switch action {
+			case BetaPolicyActionBlock:
+				return "unknown", "unknown"
+			case BetaPolicyActionFilter:
+				tier = "standard"
+			}
+			if serviceTier != "" && serviceTier != tier {
+				return "unknown", "unknown"
+			}
+			serviceTier = tier
+		}
+		if serviceTier == "standard" {
+			return "standard", "standard"
+		}
+	}
+	if group.FreeOpenAIFast {
+		return "priority", "standard"
+	}
+	return "priority", "priority"
+}
+
+func (s *BillingService) resolvedContextPricingSchedule(req TokenCostRequest) (*ContextPricingSchedule, error) {
+	resolved := req.Resolved
+	serviceTier, billingTier := plazaServiceTiers(req.Ctx, req.Group, req.Model, resolved.Mode)
+	if billingTier == "unknown" {
+		return &ContextPricingSchedule{ServiceTier: serviceTier, BillingServiceTier: billingTier, Basis: ContextPricingBasisWholeRequest}, nil
+	}
+	req.ServiceTier = billingTier
+	// Keep time/group/user/dynamic factors separate from the tier's unit prices.
+	req.RateMultiplier = 1
+	req.PricingAt = time.Time{}
 	probe := func(tokens UsageTokens) (*CostBreakdown, error) {
 		r := req
 		r.Tokens = tokens
 		return s.CalculateTokenCostForRequest(r)
 	}
 
-	plan := s.contextPricingBreakpoints(resolver, resolved, in.Model)
+	plan := s.contextPricingBreakpoints(req.Resolver, resolved, req.Model)
 	segments := buildContextSegments(plan.bounds)
 
 	tiers := make([]ContextPricingTier, 0, len(segments))
 	for _, seg := range segments {
-		tier, err := probeContextTier(seg, resolved, probe)
+		pricing := req.Resolver.GetIntervalPricing(resolved, seg.min+1)
+		pricing = s.applyModelSpecificPricingPolicy(req.Model, pricing)
+		tier, err := probeContextTier(seg, resolved, pricing, probe)
 		if err != nil {
 			return nil, err
 		}
@@ -128,7 +206,7 @@ func (s *BillingService) ResolveContextPricingSchedule(ctx context.Context, reso
 	tiers = mergeEqualContextTiers(tiers)
 	applyContextTierLabels(tiers, plan)
 
-	return &ContextPricingSchedule{Basis: ContextPricingBasisWholeRequest, Tiers: tiers, TimePricing: resolvedTimePricingSchedule(resolved)}, nil
+	return &ContextPricingSchedule{ServiceTier: serviceTier, BillingServiceTier: billingTier, Basis: ContextPricingBasisWholeRequest, Tiers: tiers, TimePricing: resolvedTimePricingSchedule(resolved)}, nil
 }
 
 // resolvedTimePricingSchedule 列出计费会生效的分时倍率时段。
@@ -265,7 +343,7 @@ func buildContextSegments(bounds []int) []contextSegment {
 // 每次只喂一种 token，ActualCost 即该项费用；旧边际规则的加倍只体现在 ActualCost
 // 而不在分项费用里，因此统一读 ActualCost。整单阶梯与边际规则在同一段内都是
 // 线性函数，差商同时适用，无需区分规则类型。
-func probeContextTier(seg contextSegment, resolved *ResolvedPricing, probe func(UsageTokens) (*CostBreakdown, error)) (ContextPricingTier, error) {
+func probeContextTier(seg contextSegment, resolved *ResolvedPricing, pricing *ModelPricing, probe func(UsageTokens) (*CostBreakdown, error)) (ContextPricingTier, error) {
 	tier := ContextPricingTier{MinTokens: seg.min, MaxTokens: seg.max}
 	c := seg.min + 1
 	delta := contextProbeDelta
@@ -294,7 +372,39 @@ func probeContextTier(seg contextSegment, resolved *ResolvedPricing, probe func(
 		return tier, err
 	}
 
+	if pricing != nil {
+		if pricing.CacheCreation1hPriceExplicit || pricing.CacheCreation1hPrice > 0 {
+			tier.CacheWrite1h, err = probeComponentPrice(func(n int) UsageTokens {
+				return UsageTokens{CacheCreationTokens: n, CacheCreation1hTokens: n}
+			}, c, delta, probe)
+			if err != nil {
+				return tier, err
+			}
+		}
+		if pricing.ImageInputPriceExplicit || pricing.ImageInputPricePerToken > 0 {
+			tier.ImageInput, err = probeComponentPrice(func(n int) UsageTokens {
+				return UsageTokens{InputTokens: n, ImageInputTokens: n}
+			}, c, delta, probe)
+			if err != nil {
+				return tier, err
+			}
+		}
+		if pricing.ImageOutputPriceExplicit || pricing.ImageOutputPricePerToken > 0 {
+			tier.ImageOutput, err = probeComponentPrice(func(n int) UsageTokens {
+				return UsageTokens{InputTokens: c, OutputTokens: n, ImageOutputTokens: n}
+			}, 0, contextProbeDelta, probe)
+			if err != nil {
+				return tier, err
+			}
+		}
+	}
 	explicit := explicitContextPricingFields(resolved, c)
+	if pricing != nil {
+		explicit.input = explicit.input || pricing.InputPricePresent || pricing.InputPricePerToken > 0
+		explicit.output = explicit.output || pricing.OutputPricePresent || pricing.OutputPricePerToken > 0
+		explicit.cacheWrite = explicit.cacheWrite || pricing.CacheCreationPriceExplicit || pricing.CacheCreationPricePerToken > 0 || pricing.CacheCreation5mPrice > 0
+		explicit.cacheRead = explicit.cacheRead || pricing.CacheReadPriceExplicit || pricing.CacheReadPricePerToken > 0
+	}
 	tier.Input = contextPricePtr(tier.Input, explicit.input)
 	tier.Output = contextPricePtr(tier.Output, explicit.output)
 	tier.CacheWrite = contextPricePtr(tier.CacheWrite, explicit.cacheWrite)
@@ -393,7 +503,9 @@ func mergeEqualContextTiers(tiers []ContextPricingTier) []ContextPricingTier {
 
 func sameContextPrices(a, b ContextPricingTier) bool {
 	return samePricePtr(a.Input, b.Input) && samePricePtr(a.Output, b.Output) &&
-		samePricePtr(a.CacheWrite, b.CacheWrite) && samePricePtr(a.CacheRead, b.CacheRead)
+		samePricePtr(a.CacheWrite, b.CacheWrite) && samePricePtr(a.CacheRead, b.CacheRead) &&
+		samePricePtr(a.CacheWrite1h, b.CacheWrite1h) && samePricePtr(a.ImageInput, b.ImageInput) &&
+		samePricePtr(a.ImageOutput, b.ImageOutput)
 }
 
 func samePricePtr(a, b *float64) bool {
